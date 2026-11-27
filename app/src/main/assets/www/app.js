@@ -253,12 +253,13 @@ function initMap() {
     // Default focus: Warsaw, Poland
     map = L.map('map', {
         zoomControl: false,
-        attributionControl: false
+        attributionControl: true
     }).setView([52.2297, 21.0122], 13);
 
-    // Dark Matter map tiles (CartoDB)
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
-        maxZoom: 20
+    // OpenStreetMap tiles; no API key required.
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
     }).addTo(map);
 
     // Reposition zoom control to bottom right
@@ -460,8 +461,9 @@ async function fetchRouteLocal(lonlats, profile, idx, nogoLonLats = '', timeoutM
         }
     }
     // Fallback: online BRouter API
-    const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile || 'trekking'}&alternativeidx=${idx}&format=geojson`;
-    const res = await fetch(url);
+    const safeIdx = Math.max(0, Math.min(3, idx || 0));
+    const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile || 'trekking'}&alternativeidx=${safeIdx}&format=geojson`;
+    const res = await fetch(url, { cache: 'no-store' });
     if (!res.ok) throw new Error("Błąd pobierania trasy");
     return res.json();
 }
@@ -499,40 +501,45 @@ async function fetchRoundTripLocal(startLat, startLng, radiusMeters, startDirect
 const ROUND_TRIP_RADIUS_FACTOR = 5;
 
 // Time budget for loop routing, scaled by the requested route length:
-// 30s per 10km of loop (min 20s) for a single variant; the whole series gets
-// perRoute * routeCount + 10s, capped at 6 minutes, so the UI always finishes.
+// Optimized timeout per route (min 8s, ~5s per 10km); whole series capped at 45s.
 function loopTimeoutForDistance(distanceKm) {
-    const perRouteSec = Math.max(20, Math.ceil(distanceKm / 10) * 30);
+    const perRouteSec = Math.max(8, Math.ceil(distanceKm / 10) * 5);
     return perRouteSec * 1000;
 }
-const LOOP_SERIES_MAX_MS = 360000;
+const LOOP_SERIES_MAX_MS = 45000;
+// Typical ratio between real road distance and straight-line perimeter between loop via-points
+const LOOP_ROAD_DETOUR_FACTOR = 1.32;
 
-async function calculateLoopRoute(start, angleDeg, distanceVal, timeoutMs = undefined) {
+async function calculateLoopRoute(start, angleDeg, distanceVal, timeoutMs = undefined, variantOptions = {}) {
     const distanceMeters = distanceVal * 1000;
-    const radiusMeters = Math.max(500, Math.round(distanceMeters / ROUND_TRIP_RADIUS_FACTOR));
+    const profile = variantOptions.profile || 'trekking';
 
-    // BRouter generates soft waypoints on a circle around start and snaps them
-    // within waypointCatchingRange, following flat infrastructure nearby.
-    let result = await fetchRoundTripLocal(start.lat, start.lng, radiusMeters, angleDeg, 5, timeoutMs);
+    // Fast, robust via-points generation with randomized geometry & road sinuosity compensation
+    const points = RouteGeo.calculateViaPoints(
+        start.lat, start.lng,
+        angleDeg,
+        distanceMeters,
+        variantOptions
+    );
 
-    // Fallback to the legacy fixed-via loop if round-trip fails.
+    const waypoints = points.waypoints || [points.p1, points.cel, points.p2];
+    const lonlats = [
+        `${start.lng},${start.lat}`,
+        ...waypoints.map(p => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`),
+        `${start.lng},${start.lat}`
+    ].join('|');
+
+    let result = null;
+    try {
+        result = await fetchRouteLocal(lonlats, profile, 0, '', timeoutMs || 10000);
+    } catch (err) {
+        console.warn(`Via-points loop routing failed at angle ${angleDeg} (${profile})`, err);
+    }
+
+    // Fallback: if via-points failed (e.g. point in body of water), try BRouter round-trip
     if (!result || !result.features || result.features.length === 0) {
-        const points = RouteGeo.calculateViaPoints(
-            start.lat, start.lng,
-            angleDeg,
-            distanceMeters,
-            0.20
-        );
-
-        const lonlats = [
-            `${start.lng},${start.lat}`,
-            `${points.p1.lng.toFixed(6)},${points.p1.lat.toFixed(6)}`,
-            `${points.cel.lng.toFixed(6)},${points.cel.lat.toFixed(6)}`,
-            `${points.p2.lng.toFixed(6)},${points.p2.lat.toFixed(6)}`,
-            `${start.lng},${start.lat}`
-        ].join('|');
-
-        result = await fetchRouteLocal(lonlats, 'trekking', 0, '', timeoutMs);
+        const radiusMeters = Math.max(500, Math.round(distanceMeters / ROUND_TRIP_RADIUS_FACTOR));
+        result = await fetchRoundTripLocal(start.lat, start.lng, radiusMeters, angleDeg, 5, Math.min(timeoutMs || 8000, 8000));
     }
 
     if (!result || !result.features || result.features.length === 0) {
@@ -604,7 +611,9 @@ function computeRouteMetrics(geojson) {
         distances.push(currentDist / 1000); // km
     }
 
-    const overlap = RouteGeo.findRouteOverlap(coordinates);
+    const overlap = RouteGeo.findRouteOverlap(coordinates, {
+        skipEndsMeters: currentMode === 'loop' ? 500 : 0
+    });
 
     return {
         coordinates,
@@ -648,6 +657,92 @@ function routeMeetsCriteria(metrics, targetDistanceMeters) {
     return true;
 }
 
+function shuffleArray(items) {
+    const arr = [...items];
+    for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+}
+
+// Build a diverse, randomized candidate plan for A→B mode:
+// combines BRouter's valid alternatives (idx 0..3 ONLY), distinct cycling profiles
+// (river, fastbike-verylowtraffic, shortest, gravel), and randomized lateral detour
+// via-points so routes genuinely vary in distance, elevation gain, and road corridor.
+function buildAbCandidatePlan(start, end, routeCount) {
+    const directLonLats = `${start.lng},${start.lat}|${end.lng},${end.lat}`;
+    const plan = [
+        // Always include the optimal trekking baseline first
+        { lonlats: directLonLats, profile: 'trekking', idx: 0, label: 'trekking-0' }
+    ];
+
+    // Valid direct alternatives & distinct cycling profiles (BRouter clamps alternativeidx to 0..3)
+    const directVariants = shuffleArray([
+        { lonlats: directLonLats, profile: 'river', idx: 0, label: 'river-0' },
+        { lonlats: directLonLats, profile: 'trekking', idx: 1, label: 'trekking-1' },
+        { lonlats: directLonLats, profile: 'fastbike-verylowtraffic', idx: 0, label: 'lowtraffic-0' },
+        { lonlats: directLonLats, profile: 'shortest', idx: 0, label: 'shortest-0' },
+        { lonlats: directLonLats, profile: 'trekking', idx: 2, label: 'trekking-2' },
+        { lonlats: directLonLats, profile: 'gravel', idx: 0, label: 'gravel-0' },
+        { lonlats: directLonLats, profile: 'trekking', idx: 3, label: 'trekking-3' }
+    ]);
+
+    // Randomized lateral detour candidates alternating left/right with escalating offset tiers
+    const detourCount = Math.max(12, routeCount * 3);
+    const detourProfiles = ['trekking', 'river', 'fastbike-verylowtraffic', 'trekking', 'gravel'];
+    const startSide = Math.random() < 0.5 ? 1 : -1;
+    const detours = [];
+
+    for (let i = 0; i < detourCount; i++) {
+        const side = (i % 2 === 0 ? 1 : -1) * startSide;
+        const tier = Math.floor(i / 2); // 0: subtle, 1: medium, 2+: wider
+        const minLat = 0.14 + Math.min(tier, 3) * 0.08;
+        const maxLat = minLat + 0.12;
+        const lateralRatio = (minLat + Math.random() * (maxLat - minLat)) * side;
+        const alongRatio = 0.25 + Math.random() * 0.50;
+        const profile = detourProfiles[(i + Math.floor(Math.random() * detourProfiles.length)) % detourProfiles.length];
+
+        if (tier >= 2 && i % 3 === 0) {
+            // S-curve / 2-point detour for wide diversity on higher route counts
+            const via1 = RouteGeo.calculateDetourViaPoint(start.lat, start.lng, end.lat, end.lng, {
+                alongRatio: 0.30 + Math.random() * 0.15,
+                lateralRatio: lateralRatio * 0.85
+            });
+            const via2 = RouteGeo.calculateDetourViaPoint(start.lat, start.lng, end.lat, end.lng, {
+                alongRatio: 0.60 + Math.random() * 0.15,
+                lateralRatio: -lateralRatio * 0.70
+            });
+            detours.push({
+                lonlats: `${start.lng},${start.lat}|${via1.lng.toFixed(6)},${via1.lat.toFixed(6)}|${via2.lng.toFixed(6)},${via2.lat.toFixed(6)}|${end.lng},${end.lat}`,
+                profile,
+                idx: 0,
+                label: `scurve-${i}`
+            });
+        } else {
+            const via = RouteGeo.calculateDetourViaPoint(start.lat, start.lng, end.lat, end.lng, {
+                alongRatio,
+                lateralRatio
+            });
+            detours.push({
+                lonlats: `${start.lng},${start.lat}|${via.lng.toFixed(6)},${via.lat.toFixed(6)}|${end.lng},${end.lat}`,
+                profile,
+                idx: 0,
+                label: `detour-${i}`
+            });
+        }
+    }
+
+    // Interleave direct profile variants and randomized detours right from batch 1
+    // so even 3-route searches mix flat corridors, different profiles, and varied detours.
+    const maxLen = Math.max(directVariants.length, detours.length);
+    for (let i = 0; i < maxLen; i++) {
+        if (i < directVariants.length) plan.push(directVariants[i]);
+        if (i < detours.length) plan.push(detours[i]);
+    }
+    return plan;
+}
+
 async function calculateRoutes() {
     if (currentMode === 'ab') {
         if (!startMarker || !endMarker) {
@@ -678,42 +773,48 @@ async function calculateRoutes() {
         if (currentMode === 'ab') {
             const start = startMarker.getLatLng();
             const end = endMarker.getLatLng();
-            const lonlats = `${start.lng},${start.lat}|${end.lng},${end.lat}`;
+            const candidatePlan = buildAbCandidatePlan(start, end, routeCount);
 
             let completed = 0;
-            let alternativeIdx = 0;
+            let planCursor = 0;
             const allResults = [];
-            // Keep requesting further BRouter alternatives until we have the
-            // requested number of variants that pass the criteria (or run out).
-            while (allResults.length < routeCount && alternativeIdx < MAX_ALTERNATIVES) {
+            const dedupOpts = { similarityThreshold: 0.80, proximityMeters: 60 };
+
+            while (allResults.length < routeCount && planCursor < candidatePlan.length) {
                 const needed = routeCount - allResults.length;
-                const indices = [];
-                while (indices.length < needed && alternativeIdx < MAX_ALTERNATIVES) {
-                    indices.push(alternativeIdx);
-                    alternativeIdx++;
-                }
-                const batch = await Promise.all(indices.map(idx => {
-                    return fetchRouteLocal(lonlats, 'trekking', idx)
+                // Fetch a small overshoot per batch to absorb duplicates/rejects in one round-trip
+                const batchSize = Math.min(5, Math.max(needed + 1, 3), candidatePlan.length - planCursor);
+                const batchSpecs = candidatePlan.slice(planCursor, planCursor + batchSize);
+                planCursor += batchSpecs.length;
+
+                const batch = await Promise.all(batchSpecs.map(spec => {
+                    return fetchRouteLocal(spec.lonlats, spec.profile, spec.idx)
                         .then(geojson => {
                             completed++;
-                            showLoader(`Obliczanie wariantu ${Math.min(completed, routeCount)} z ${routeCount}...`);
-                            return { index: idx, geojson: geojson };
+                            showLoader(`Obliczanie wariantu ${Math.min(allResults.length + 1, routeCount)} z ${routeCount}...`);
+                            return { spec, geojson };
                         })
                         .catch(err => {
                             completed++;
-                            showLoader(`Obliczanie wariantu ${Math.min(completed, routeCount)} z ${routeCount}...`);
-                            console.warn(`Alternative ${idx} failed or not available`, err);
+                            console.warn(`A→B candidate ${spec.label} failed`, err);
                             return null;
                         });
                 }));
+
                 for (const r of batch) {
                     if (r !== null && r.geojson && r.geojson.features && r.geojson.features.length > 0) {
                         const metrics = computeRouteMetrics(r.geojson);
+                        // Skip identical or near-identical routes
+                        if (RouteGeo.isDuplicateRoute({ metrics }, allResults, dedupOpts)) {
+                            console.info(`A→B candidate ${r.spec.label} skipped (duplicate)`);
+                            continue;
+                        }
                         if (routeMeetsCriteria(metrics, 0)) {
                             allResults.push({ index: allResults.length, geojson: r.geojson, metrics });
-                        } else {
+                            if (allResults.length >= routeCount) break;
+                        } else if (!RouteGeo.isDuplicateRoute({ metrics }, rejectedPool, dedupOpts)) {
                             rejectedPool.push({ geojson: r.geojson, metrics });
-                            console.warn(`Alternative ${r.index} rejected (criteria not met)`, metrics);
+                            console.warn(`A→B candidate ${r.spec.label} rejected (criteria not met)`, metrics);
                         }
                     }
                 }
@@ -725,42 +826,76 @@ async function calculateRoutes() {
             targetDistanceMeters = distanceVal * 1000;
 
             const triedAngles = new Set();
-            let angleOffset = 0;
+            // Start from a random compass direction every time the user plans!
+            const baseAngle = Math.floor(Math.random() * 360);
+            let angleOffset = baseAngle;
             let completed = 0;
+            let attemptCounter = 0;
             const perRouteTimeoutMs = loopTimeoutForDistance(distanceVal);
             const seriesTimeoutMs = Math.min(perRouteTimeoutMs * routeCount + 10000, LOOP_SERIES_MAX_MS);
             const loopDeadline = Date.now() + seriesTimeoutMs;
             let seriesActive = true;
+            const MAX_LOOP_ATTEMPTS = Math.max(12, Math.min(24, routeCount * 3));
+            const loopProfiles = shuffleArray(['trekking', 'fastbike-verylowtraffic', 'gravel', 'fastbike']);
+            const dedupOpts = { similarityThreshold: 0.78, proximityMeters: 70 };
 
-            while (results.length < routeCount && triedAngles.size < 36 && Date.now() < loopDeadline) {
+            while (results.length < routeCount && triedAngles.size < MAX_LOOP_ATTEMPTS && Date.now() < loopDeadline) {
                 const needed = routeCount - results.length;
-                const step = 360 / routeCount;
+                const step = 360 / Math.max(routeCount, 3);
                 const newAngles = [];
                 
-                for (let i = 0; i < routeCount; i++) {
-                    const angle = (i * step + angleOffset) % 360;
+                for (let i = 0; i < Math.max(routeCount, needed + 1); i++) {
+                    // Introduce random jitter of ±12° around the stepping angle
+                    const jitter = Math.round((Math.random() - 0.5) * 24);
+                    const angle = (Math.round(i * step + angleOffset + jitter) % 360 + 360) % 360;
                     if (!triedAngles.has(angle)) {
                         newAngles.push(angle);
                     }
                 }
 
                 if (newAngles.length === 0) {
-                    angleOffset = (angleOffset + 15) % 360;
+                    angleOffset = (angleOffset + Math.round(step / 2) + 11 + Math.floor(Math.random() * 17)) % 360;
                     continue;
                 }
 
-                const anglesToTry = newAngles.slice(0, needed);
+                const batchLimit = Math.min(5, needed + (needed < routeCount ? 1 : 0));
+                const anglesToTry = newAngles.slice(0, Math.min(batchLimit, MAX_LOOP_ATTEMPTS - triedAngles.size));
                 anglesToTry.forEach(a => triedAngles.add(a));
 
-                showLoader(`Obliczanie wariantu ${completed} z ${routeCount}...`);
+                showLoader(`Obliczanie wariantu ${Math.min(results.length + 1, routeCount)} z ${routeCount}...`);
 
-                const batchPromises = anglesToTry.map((angle) => {
-                    return calculateLoopRoute(start, angle, distanceVal, perRouteTimeoutMs)
+                const batchPromises = anglesToTry.map((angle, batchIdx) => {
+                    const globalIdx = attemptCounter++;
+                    // Spread target loop length intentionally across variants (approx. 0.84x – 1.16x
+                    // of requested distance) while compensating for road sinuosity (~1.32x),
+                    // so every route differs in distance AND elevation gain while staying on target.
+                    const spreadPos = anglesToTry.length > 1
+                        ? (batchIdx / (anglesToTry.length - 1)) - 0.5 // -0.5 .. +0.5
+                        : (Math.random() - 0.5);
+                    const desiredRatio = 1.0 + spreadPos * 0.28 + (Math.random() - 0.5) * 0.08;
+                    const distanceScale = Math.max(0.55, Math.min(1.05, desiredRatio / LOOP_ROAD_DETOUR_FACTOR));
+
+                    // Vary cycling profile across variants (always keep trekking in the mix)
+                    const profile = (globalIdx === 0)
+                        ? 'trekking'
+                        : loopProfiles[globalIdx % loopProfiles.length];
+
+                    // Randomize geometry parameters for rich variety:
+                    const variantOptions = {
+                        shape: (globalIdx % 3 === 1 || Math.random() < 0.35) ? 'triangle' : 'diamond',
+                        widthScale: 0.75 + Math.random() * 0.50, // 0.75 - 1.25
+                        asymmetry: (Math.random() - 0.5) * 0.40, // -0.20 to +0.20
+                        clockwise: Math.random() < 0.5,
+                        distanceScale,
+                        profile
+                    };
+
+                    return calculateLoopRoute(start, angle, distanceVal, perRouteTimeoutMs, variantOptions)
                         .then(geojson => {
                             if (!seriesActive) return null;
                             completed++;
                             showLoader(`Obliczanie wariantu ${Math.min(completed, routeCount)} z ${routeCount}...`);
-                            return { geojson, angle };
+                            return { geojson, angle, profile };
                         })
                         .catch(err => {
                             if (!seriesActive) return null;
@@ -787,8 +922,11 @@ async function calculateRoutes() {
                 for (const r of batchResults) {
                     if (r !== null && r.geojson && r.geojson.features && r.geojson.features.length > 0) {
                         const metrics = computeRouteMetrics(r.geojson);
-                        // Reject candidates that fail the criteria and keep searching
-                        // until the requested number of variants is reached.
+                        // Skip identical or mirror-identical loops
+                        if (RouteGeo.isDuplicateRoute({ metrics }, results, dedupOpts)) {
+                            console.info(`Loop candidate at angle ${r.angle} skipped (duplicate)`);
+                            continue;
+                        }
                         if (routeMeetsCriteria(metrics, targetDistanceMeters)) {
                             results.push({
                                 index: results.length,
@@ -796,7 +934,8 @@ async function calculateRoutes() {
                                 geojson: r.geojson,
                                 metrics
                             });
-                        } else {
+                            if (results.length >= routeCount) break;
+                        } else if (!RouteGeo.isDuplicateRoute({ metrics }, rejectedPool, dedupOpts)) {
                             rejectedPool.push({ angle: r.angle, geojson: r.geojson, metrics });
                             console.warn("Loop candidate rejected (criteria not met)", metrics);
                         }
@@ -809,18 +948,27 @@ async function calculateRoutes() {
                 }
 
                 if (results.length < routeCount) {
-                    angleOffset = (angleOffset + 15) % 360;
+                    // Jump into the middle of unexplored compass sectors
+                    angleOffset = (angleOffset + Math.round(step / 2) + Math.floor(Math.random() * 15)) % 360;
                 }
             }
         }
 
-        // If every candidate was rejected by the criteria, fall back to the
-        // closest candidates so the user still gets usable results (e.g. in
-        // hilly terrain where nothing is flat enough).
-        if (results.length === 0 && rejectedPool.length > 0) {
+        // Adaptive fill (applies to BOTH A→B and Loop modes): if strict criteria left
+        // some slots empty (e.g. hilly terrain), fill from deduplicated rejectedPool
+        // sorted by score — never duplicating an already-selected route!
+        if (results.length < routeCount && rejectedPool.length > 0) {
+            const fillDedupOpts = { similarityThreshold: 0.80, proximityMeters: 65 };
             rejectedPool.forEach(r => { r.score = computeRouteScore(r.metrics, targetDistanceMeters); });
             rejectedPool.sort((a, b) => a.score - b.score);
-            results = rejectedPool.slice(0, routeCount).map((r, i) => ({ ...r, index: i }));
+            for (const r of rejectedPool) {
+                if (results.length >= routeCount) break;
+                if (RouteGeo.isDuplicateRoute(r, results, fillDedupOpts)) continue;
+                results.push({
+                    ...r,
+                    index: results.length
+                });
+            }
         }
 
         hideLoader();
@@ -839,6 +987,7 @@ async function calculateRoutes() {
                 const m = res.metrics || computeRouteMetrics(res.geojson);
                 return {
                     index: res.index,
+                    angle: res.angle,
                     coordinates: m.coordinates,
                     distanceMeters: m.distanceMeters,
                     distanceKm: m.distanceKm,

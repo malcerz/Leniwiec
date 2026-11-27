@@ -2,7 +2,19 @@
 // Run with:  node --test app/src/main/assets/www/tests/geo-utils.test.js
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { findRouteOverlap, findDuplicatePoints, mergeRouteSegments, buildNogoPoints, distanceMeters, findClosePointPairs, removeBacktracking } = require('../geo-utils');
+const {
+    findRouteOverlap,
+    findDuplicatePoints,
+    mergeRouteSegments,
+    buildNogoPoints,
+    distanceMeters,
+    findClosePointPairs,
+    removeBacktracking,
+    calculateViaPoints,
+    calculateDetourViaPoint,
+    computeRouteSimilarity,
+    isDuplicateRoute
+} = require('../geo-utils');
 
 // A clean closed square: each side is a distinct direction, no backtracking.
 function squareLoop(centerLon, centerLat, sizeDeg, pointsPerSide) {
@@ -98,6 +110,30 @@ test('findRouteOverlap: short route below scan threshold is not flagged', () => 
     const coords = [[21.0, 52.2, 100], [21.001, 52.201, 100], [21.002, 52.202, 100]];
     const result = findRouteOverlap(coords);
     assert.equal(result.hasOverlap, false);
+});
+
+test('findRouteOverlap: skipEndsMeters ignores start/finish driveway stem in loop mode', () => {
+    // Build a lollipop loop: 400m stem out, ~2km square loop, 400m stem back
+    const stemLengthDeg = 0.004; // ~440m
+    const stemOut = [];
+    const stemIn = [];
+    for (let p = 0; p <= 15; p++) {
+        const t = p / 15;
+        stemOut.push([21.0, 52.2 + stemLengthDeg * t, 100]);
+        stemIn.unshift([21.0, 52.2 + stemLengthDeg * t, 100]);
+    }
+    const loopCenter = [21.0, 52.2 + stemLengthDeg];
+    // size 0.005 => side ~1.1km, perimeter ~4.4km. Stem 440m * 2 = 880m => ~17% overlap
+    const loop = squareLoop(loopCenter[0], loopCenter[1] + 0.005, 0.005, 20);
+    const lollipop = [...stemOut, ...loop.slice(1), ...stemIn.slice(1)];
+
+    // Without skipEndsMeters, the stem is flagged as duplicate overlap (>8%)
+    const withoutSkip = findRouteOverlap(lollipop, { skipEndsMeters: 0, overlapRatioThreshold: 0.08 });
+    assert.equal(withoutSkip.hasOverlap, true, 'stem should be detected when skipEndsMeters is 0');
+
+    // With skipEndsMeters, the stem is ignored as natural start/end access
+    const withSkip = findRouteOverlap(lollipop, { skipEndsMeters: 600, overlapRatioThreshold: 0.08 });
+    assert.equal(withSkip.hasOverlap, false, 'stem should be ignored when skipEndsMeters covers it');
 });
 
 test('mergeRouteSegments stitches legs without duplicating the shared joint point', () => {
@@ -249,4 +285,66 @@ test('removeBacktracking: full loop is not truncated by start/end proximity', ()
     // It should not cut the loop even if proximity tolerance is very high (500m),
     // because the detour (the entire loop) is almost 100% of the total distance.
     assert.equal(cleaned.length, coords.length, 'the main loop body should be preserved');
+});
+
+// ──── calculateViaPoints tests ────
+
+test('calculateViaPoints: classic signature produces valid 4-point diamond', () => {
+    const pts = calculateViaPoints(52.2, 21.0, 45, 20000, 0.20);
+    assert.ok(pts.p1 && pts.cel && pts.p2);
+    assert.equal(pts.waypoints.length, 3);
+    assert.ok(Math.abs(pts.p1.lat - 52.2) > 0.001);
+});
+
+test('calculateViaPoints: supports triangle shape and randomized options', () => {
+    const ptsDiamond = calculateViaPoints(52.2, 21.0, 90, 15000, { shape: 'diamond', widthScale: 1.2, clockwise: false });
+    assert.equal(ptsDiamond.waypoints.length, 3);
+
+    const ptsTriangle = calculateViaPoints(52.2, 21.0, 90, 15000, { shape: 'triangle', clockwise: true });
+    assert.equal(ptsTriangle.waypoints.length, 2);
+    assert.ok(ptsTriangle.p1 && ptsTriangle.p2);
+});
+
+test('calculateViaPoints: distanceScale scales loop dimensions', () => {
+    const small = calculateViaPoints(52.2, 21.0, 0, 10000, { distanceScale: 0.65 });
+    const large = calculateViaPoints(52.2, 21.0, 0, 10000, { distanceScale: 1.0 });
+    const dSmall = distanceMeters(21.0, 52.2, small.cel.lng, small.cel.lat);
+    const dLarge = distanceMeters(21.0, 52.2, large.cel.lng, large.cel.lat);
+    assert.ok(dSmall < dLarge * 0.72, `expected scaled loop to be smaller (${dSmall} vs ${dLarge})`);
+});
+
+// ──── calculateDetourViaPoint tests ────
+
+test('calculateDetourViaPoint: left and right offsets lie on opposite sides of A->B', () => {
+    const left = calculateDetourViaPoint(52.20, 21.00, 52.25, 21.00, { alongRatio: 0.5, lateralRatio: -0.25 });
+    const right = calculateDetourViaPoint(52.20, 21.00, 52.25, 21.00, { alongRatio: 0.5, lateralRatio: 0.25 });
+    // Heading due North: right is East (> 21.0), left is West (< 21.0)
+    assert.ok(right.lng > 21.005, `expected right offset east of line, got ${right.lng}`);
+    assert.ok(left.lng < 20.995, `expected left offset west of line, got ${left.lng}`);
+    assert.ok(Math.abs(right.lat - 52.225) < 0.002);
+});
+
+// ──── computeRouteSimilarity & isDuplicateRoute tests ────
+
+test('computeRouteSimilarity: identical and reversed routes score ~1.0', () => {
+    const loop = squareLoop(21.0, 52.2, 0.02, 25);
+    const reversed = [...loop].reverse();
+    assert.ok(computeRouteSimilarity(loop, loop) > 0.99);
+    assert.ok(computeRouteSimilarity(loop, reversed) > 0.95);
+});
+
+test('computeRouteSimilarity: spatially distinct loops score low', () => {
+    const loopA = squareLoop(21.0, 52.2, 0.02, 25);
+    const loopB = squareLoop(21.1, 52.2, 0.02, 25); // shifted east by ~7 km
+    assert.ok(computeRouteSimilarity(loopA, loopB) < 0.1);
+});
+
+test('isDuplicateRoute: flags identical/reversed routes and allows distinct ones', () => {
+    const loopA = squareLoop(21.0, 52.2, 0.02, 25);
+    const loopRev = [...loopA].reverse();
+    const loopB = squareLoop(21.08, 52.25, 0.02, 25);
+
+    const existing = [{ metrics: { coordinates: loopA, distanceMeters: 10000, elevationGain: 45 } }];
+    assert.equal(isDuplicateRoute({ metrics: { coordinates: loopRev, distanceMeters: 10000, elevationGain: 45 } }, existing), true);
+    assert.equal(isDuplicateRoute({ metrics: { coordinates: loopB, distanceMeters: 11200, elevationGain: 78 } }, existing), false);
 });

@@ -2,6 +2,7 @@ package com.example.leniwiec.routing
 
 import android.content.Context
 import android.util.Log
+import btools.mapaccess.MatchedWaypoint
 import btools.router.FormatJson
 import btools.router.OsmNodeNamed
 import btools.router.RoutingContext
@@ -22,7 +23,7 @@ class LocalRouteService(private val appContext: Context) {
     private const val TAG = "LocalRouteService"
     private const val PROFILES_DIR = "brouter/profiles2"
     private const val SEGMENTS_DIR = "brouter/segments4"
-    private const val ROUTE_TIMEOUT_MS = 5_000L
+    private const val ROUTE_TIMEOUT_MS = 20_000L
   }
 
   private var initialized = false
@@ -106,11 +107,20 @@ class LocalRouteService(private val appContext: Context) {
 
       val segmentsDir = File(appContext.filesDir, "$SEGMENTS_DIR")
       val profilesDir = File(appContext.filesDir, "$PROFILES_DIR")
-      val profileFile = File(profilesDir, "$profile.brf")
+      var resolvedProfile = profile
+      var profileFile = File(profilesDir, "$resolvedProfile.brf")
 
       if (!profileFile.exists()) {
-        Log.e(TAG, "Profile not found: ${profileFile.absolutePath}")
-        return@withContext null
+        copyProfilesFromAssets(profilesDir)
+      }
+      if (!profileFile.exists()) {
+        Log.w(TAG, "Profile not found: ${profileFile.absolutePath}, falling back to trekking")
+        resolvedProfile = "trekking"
+        profileFile = File(profilesDir, "$resolvedProfile.brf")
+        if (!profileFile.exists()) {
+          Log.e(TAG, "Fallback profile not found: ${profileFile.absolutePath}")
+          return@withContext null
+        }
       }
 
       if (!hasAnyData()) {
@@ -123,7 +133,7 @@ class LocalRouteService(private val appContext: Context) {
 
       // Configure routing context
       val rc = RoutingContext()
-      rc.localFunction = profile
+      rc.localFunction = resolvedProfile
       rc.alternativeIdx = alternativeIdx
       val nogoPoints = parseNogoPoints(nogoLonLats)
       if (nogoPoints.isNotEmpty()) {
@@ -317,7 +327,7 @@ class LocalRouteService(private val appContext: Context) {
         if (index == 0 || index == parts.size - 1) {
           wpttype = 0 // MatchedWaypoint.WAYPOINT_TYPE_FIXED (value 0)
         } else {
-          wpttype = 2 // MatchedWaypoint.WAYPOINT_TYPE_SHAPING
+          wpttype = MatchedWaypoint.WAYPOINT_TYPE_SHAPING // value 1 (route next to this point)
         }
       }
     }
