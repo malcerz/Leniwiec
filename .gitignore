@@ -18,3 +18,7 @@
 /Uruchom_Leniwiec.ps1
 /Uruchom_Leniwiec*.bat
 
+# Debug APKs (never bundle into assets or track in git)
+/app-debug.apk
+/app/src/main/assets/*.apk
+

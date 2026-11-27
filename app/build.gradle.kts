@@ -14,14 +14,34 @@ android {
         applicationId = "com.example.leniwiec"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = providers.environmentVariable("APP_VERSION_CODE").orNull?.toIntOrNull() ?: 34
+        versionName = providers.environmentVariable("APP_VERSION_NAME").orNull ?: "1.004"
+    }
+
+    signingConfigs {
+        val keystorePath = providers.environmentVariable("KEYSTORE_PATH").orNull
+        if (!keystorePath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = providers.environmentVariable("KEYSTORE_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("KEY_ALIAS").orNull
+                keyPassword = providers.environmentVariable("KEY_PASSWORD").orNull
+                storeType = if (keystorePath.endsWith(".p12", ignoreCase = true) ||
+                    keystorePath.endsWith(".pfx", ignoreCase = true)
+                ) "PKCS12" else "JKS"
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug") 
+            val hasReleaseKeystore = !providers.environmentVariable("KEYSTORE_PATH").orNull.isNullOrBlank()
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
